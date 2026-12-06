@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Voice-bridge relay. Two independent loops in one process:
+"""Voice-bridge relay. One loop on ONE Postgres connection (OUT, IN and CTL take turns; LISTEN wakes it):
 
   OUT: tail the Claude Code session TRANSCRIPT (JSONL) and mirror each new ASSISTANT text message
        into claude_msg(direction='out'). Structured, robust -- never scrapes the TUI. Dedup by
@@ -49,9 +49,11 @@ def wait_wake(con, timeout):
     try:
         gen = con.notifies(timeout=timeout, stop_after=1)
     except TypeError:          # psycopg < 3.2 has no timeout/stop_after: fall back to the plain poll
-        time.sleep(timeout); return
+        time.sleep(timeout); return True
+    got = False
     for _ in gen:
-        pass
+        got = True
+    return got
 
 
 def detect_pane():
@@ -229,9 +231,9 @@ def settle_state(con):
         return
     if (time.time() - _pend["since"]) < WAIT_DEBOUNCE_S:
         return
-    row = pg.q1("SELECT state, since FROM claude_status WHERE singleton")
-    if row and row["state"] == "working":
-        worked = (dt.datetime.now(dt.timezone.utc) - row["since"]).total_seconds()
+    row = con.execute("SELECT state, since FROM claude_status WHERE singleton").fetchone()
+    if row and row[0] == "working":
+        worked = (dt.datetime.now(dt.timezone.utc) - row[1]).total_seconds()
         con.execute("""INSERT INTO claude_msg(direction, body, delivered, src_uuid)
                        VALUES ('sys', %s, true, %s)""",
                     (f"⏱ churned {_fmt(worked)}", f"churn-{int(time.time())}"))
@@ -273,51 +275,34 @@ def session_pid():
     return None
 
 
-def ctl_loop(con):
+def ctl_step(con):
     """Emergency control: deliver SIGINT to the session's claude pid. int=once (interrupt current
-    turn, the ESC equivalent for a bg session), int2=twice ~150ms apart (harder Ctrl-C)."""
+    turn, the ESC equivalent for a bg session), int2=twice ~150ms apart (harder Ctrl-C).
+    Errors propagate to main(), which exits (the wrapper restarts the relay)."""
     import signal
-    con.execute(f"LISTEN {WAKE}")
-    print(f"CTL: waiting on NOTIFY {WAKE} (fallback poll 1s) for interrupts", flush=True)
-    while True:
-        try:
-            rows = con.execute(
-                "SELECT id, cmd FROM claude_ctl WHERE NOT delivered ORDER BY id").fetchall()
-            for cid, cmd in rows:
-                pid = session_pid()
-                if pid:
-                    try:
-                        os.kill(pid, signal.SIGINT)
-                        if cmd == "int2":
-                            time.sleep(0.15); os.kill(pid, signal.SIGINT)
-                        print(f"CTL: {cmd} -> SIGINT pid {pid}", flush=True)
-                    except Exception as e:
-                        print(f"CTL: signal failed: {e}", flush=True)
-                else:
-                    print("CTL: no session pid found", flush=True)
-                con.execute("UPDATE claude_ctl SET delivered=true WHERE id=%s", (cid,))
-        except Exception as e:
-            # DIE. Do NOT catch-and-continue: this exact handler swallowed
-            # "OperationalError: the connection is closed" on every poll for hours
-            # after postgres was restarted, while the process stayed alive and the phone UI silently
-            # stopped updating. A relay that keeps looping over a dead connection is worse than one
-            # that exits: the tmux wrapper restarts it in seconds AND fires notify_claude, so a crash
-            # is visible and self-healing where a swallowed error is neither.
-            print(f"CTL: FATAL {type(e).__name__}: {e}", flush=True)
-            os._exit(1)
-        try:
-            wait_wake(con, 1)
-        except Exception as e:
-            print(f"CTL: FATAL {type(e).__name__}: {e}", flush=True)
-            os._exit(1)
+    rows = con.execute(
+        "SELECT id, cmd FROM claude_ctl WHERE NOT delivered ORDER BY id").fetchall()
+    for cid, cmd in rows:
+        pid = session_pid()
+        if pid:
+            try:
+                os.kill(pid, signal.SIGINT)
+                if cmd == "int2":
+                    time.sleep(0.15); os.kill(pid, signal.SIGINT)
+                print(f"CTL: {cmd} -> SIGINT pid {pid}", flush=True)
+            except Exception as e:
+                print(f"CTL: signal failed: {e}", flush=True)
+        else:
+            print("CTL: no session pid found", flush=True)
+        con.execute("UPDATE claude_ctl SET delivered=true WHERE id=%s", (cid,))
 
 
-def out_loop(con):
+def out_init():
     """Cursor by file byte offset AND uuid dedup (the unique index is the real guard)."""
     path = detect_transcript()
     if not path:
         print("OUT: no transcript found", flush=True)
-        return
+        return None
     print(f"OUT: tailing {path}", flush=True)
     # START AT ZERO, NOT AT EOF. The INSERT below dedups on src_uuid (ON CONFLICT DO NOTHING), so a
     # full re-read is idempotent -- it inserts only turns the DB is missing and costs one scan.
@@ -327,87 +312,90 @@ def out_loop(con):
     # still showed nothing newer than 01:47, because the gap was skipped rather than backfilled. A
     # relay that loses exactly the window it was broken for is the worst possible behaviour: the user
     # cannot tell "nothing happened" from "I missed it".
-    offset = 0
-    last_detect = time.monotonic()
-    while True:
-        try:
-            # re-detect in case the active conversation rotated to a new file. THROTTLED: detection spawns
-            # tmux + ps per pane, fine once every few seconds, wasteful at the 0.25 s tail rate.
-            if time.monotonic() - last_detect >= REDETECT:
-                last_detect = time.monotonic()
-                newp = detect_transcript() or path
-                if newp != path:
-                    path, offset = newp, 0
-            size = os.path.getsize(path)
-            if size < offset:          # file truncated/rotated
-                offset = 0
-            if size > offset:
-                with open(path, "r") as fh:
-                    fh.seek(offset)
-                    chunk = fh.read()
-                    offset = fh.tell()
-                for line in chunk.splitlines():
-                    if not line.strip():
-                        continue
-                    try:
-                        rec = json.loads(line)
-                    except Exception:
-                        continue
-                    st = turn_state(rec)
-                    if st == "working":
-                        _pend["state"] = None       # any activity cancels a pending settle
-                        set_state(con, "working")
-                    elif st == "waiting" and _pend["state"] != "waiting":
-                        _pend["state"], _pend["since"] = "waiting", time.time()
-                    direction, text, uuid = transcript_msg(rec)
-                    suggest = None
-                    if direction == "out":
-                        text, suggest = split_suggest(text)   # pull @@suggest: off the assistant turn
-                    if direction and text and uuid:
-                        # A user turn the PAGE sent already has a row (direction='in', src_uuid NULL,
-                        # delivered by the IN loop). Mirroring its transcript echo inserted it a SECOND
-                        # time. Claim that row instead: attach this uuid to the newest recent delivered
-                        # page row whose body matches (exactly, or as the tail of the transcript text --
-                        # a stray char already in the pane's input can prefix it, e.g. "c" + "ok, ...").
-                        # Compared WHITESPACE-NORMALIZED: send_to_pane collapses newlines to spaces, so a
-                        # multi-line body (the dock's "[sent from page]\n<url>\n\n..." context) never matched
-                        # exactly and every such message showed twice.
-                        if direction == "in":
-                            claimed = con.execute(
-                                """UPDATE claude_msg SET src_uuid = %s
-                                    WHERE id = (SELECT id FROM (SELECT id, btrim(regexp_replace(body, '\\s+', ' ', 'g')) AS nb
-                                                                  FROM claude_msg
-                                                                 WHERE direction = 'in' AND src_uuid IS NULL AND delivered
-                                                                   AND ts > now() - interval '10 minutes') m
-                                                 WHERE nb = %s OR right(%s, length(nb)) = nb
-                                                 ORDER BY id DESC LIMIT 1)
-                                      -- the relay REPLAYS the transcript from offset 0 on restart: a turn
-                                      -- already mirrored must not be claimed again (unique src_uuid).
-                                      AND NOT EXISTS (SELECT 1 FROM claude_msg WHERE src_uuid = %s)""",
-                                (uuid, " ".join(text.split()), " ".join(text.split()), uuid)).rowcount
-                            if claimed:
-                                continue
-                        # src_uuid keys the row to the transcript turn (dedup). delivered=true means
-                        # the IN loop never tries to re-send these -- they ALREADY happened. The IN
-                        # loop only send-keys the phone's fresh delivery rows (src_uuid IS NULL).
-                        con.execute(
-                            """INSERT INTO claude_msg(direction, body, delivered, src_uuid, suggest)
-                               VALUES(%s, %s, true, %s, %s) ON CONFLICT (src_uuid) DO NOTHING""",
-                            (direction, text, uuid, suggest))
-        except Exception as e:
-            # DIE. Do NOT catch-and-continue: this exact handler swallowed
-            # "OperationalError: the connection is closed" on every poll for hours
-            # after postgres was restarted, while the process stayed alive and the phone UI silently
-            # stopped updating. A relay that keeps looping over a dead connection is worse than one
-            # that exits: the tmux wrapper restarts it in seconds AND fires notify_claude, so a crash
-            # is visible and self-healing where a swallowed error is neither.
-            print(f"OUT: FATAL {type(e).__name__}: {e}", flush=True)
-            os._exit(1)
-        # SETTLE ON EVERY POLL, not only when a record arrives. The last record of a turn is the
-        # assistant's final text; if nothing follows, no further iteration would ever commit the
-        # WAITING transition and the indicator would sit on "working" forever.
-        settle_state(con)
-        time.sleep(TAIL)
+    return {"path": path, "offset": 0, "last_detect": time.monotonic()}
+
+
+def out_step(con, cur):
+    """One tail pass of the transcript (called every TAIL seconds from the main loop)."""
+    path, offset, last_detect = cur["path"], cur["offset"], cur["last_detect"]
+    try:
+        # re-detect in case the active conversation rotated to a new file. THROTTLED: detection spawns
+        # tmux + ps per pane, fine once every few seconds, wasteful at the 0.25 s tail rate.
+        if time.monotonic() - last_detect >= REDETECT:
+            last_detect = time.monotonic()
+            newp = detect_transcript() or path
+            if newp != path:
+                path, offset = newp, 0
+        size = os.path.getsize(path)
+        if size < offset:          # file truncated/rotated
+            offset = 0
+        if size > offset:
+            with open(path, "r") as fh:
+                fh.seek(offset)
+                chunk = fh.read()
+                offset = fh.tell()
+            for line in chunk.splitlines():
+                if not line.strip():
+                    continue
+                try:
+                    rec = json.loads(line)
+                except Exception:
+                    continue
+                st = turn_state(rec)
+                if st == "working":
+                    _pend["state"] = None       # any activity cancels a pending settle
+                    set_state(con, "working")
+                elif st == "waiting" and _pend["state"] != "waiting":
+                    _pend["state"], _pend["since"] = "waiting", time.time()
+                direction, text, uuid = transcript_msg(rec)
+                suggest = None
+                if direction == "out":
+                    text, suggest = split_suggest(text)   # pull @@suggest: off the assistant turn
+                if direction and text and uuid:
+                    # A user turn the PAGE sent already has a row (direction='in', src_uuid NULL,
+                    # delivered by the IN loop). Mirroring its transcript echo inserted it a SECOND
+                    # time. Claim that row instead: attach this uuid to the newest recent delivered
+                    # page row whose body matches (exactly, or as the tail of the transcript text --
+                    # a stray char already in the pane's input can prefix it, e.g. "c" + "ok, ...").
+                    # Compared WHITESPACE-NORMALIZED: send_to_pane collapses newlines to spaces, so a
+                    # multi-line body (the dock's "[sent from page]\n<url>\n\n..." context) never matched
+                    # exactly and every such message showed twice.
+                    if direction == "in":
+                        claimed = con.execute(
+                            """UPDATE claude_msg SET src_uuid = %s
+                                WHERE id = (SELECT id FROM (SELECT id, btrim(regexp_replace(body, '\\s+', ' ', 'g')) AS nb
+                                                              FROM claude_msg
+                                                             WHERE direction = 'in' AND src_uuid IS NULL AND delivered
+                                                               AND ts > now() - interval '10 minutes') m
+                                             WHERE nb = %s OR right(%s, length(nb)) = nb
+                                             ORDER BY id DESC LIMIT 1)
+                                  -- the relay REPLAYS the transcript from offset 0 on restart: a turn
+                                  -- already mirrored must not be claimed again (unique src_uuid).
+                                  AND NOT EXISTS (SELECT 1 FROM claude_msg WHERE src_uuid = %s)""",
+                            (uuid, " ".join(text.split()), " ".join(text.split()), uuid)).rowcount
+                        if claimed:
+                            continue
+                    # src_uuid keys the row to the transcript turn (dedup). delivered=true means
+                    # the IN loop never tries to re-send these -- they ALREADY happened. The IN
+                    # loop only send-keys the phone's fresh delivery rows (src_uuid IS NULL).
+                    con.execute(
+                        """INSERT INTO claude_msg(direction, body, delivered, src_uuid, suggest)
+                           VALUES(%s, %s, true, %s, %s) ON CONFLICT (src_uuid) DO NOTHING""",
+                        (direction, text, uuid, suggest))
+    except Exception as e:
+        # DIE. Do NOT catch-and-continue: this exact handler swallowed
+        # "OperationalError: the connection is closed" on every poll for hours
+        # after postgres was restarted, while the process stayed alive and the phone UI silently
+        # stopped updating. A relay that keeps looping over a dead connection is worse than one
+        # that exits: the tmux wrapper restarts it in seconds AND fires notify_claude, so a crash
+        # is visible and self-healing where a swallowed error is neither.
+        print(f"OUT: FATAL {type(e).__name__}: {e}", flush=True)
+        os._exit(1)
+    cur["path"], cur["offset"], cur["last_detect"] = path, offset, last_detect
+    # SETTLE ON EVERY POLL, not only when a record arrives. The last record of a turn is the
+    # assistant's final text; if nothing follows, no further iteration would ever commit the
+    # WAITING transition and the indicator would sit on "working" forever.
+    settle_state(con)
 
 
 def send_to_pane(pane, body):
@@ -470,72 +458,76 @@ def multi_admin(con):
     ).fetchone()[0]
 
 
-def in_loop(con):
-    con.execute(f"LISTEN {WAKE}")
-    print(f"IN: waiting on NOTIFY {WAKE} (fallback poll {POLL}s) for phone messages", flush=True)
-    while True:
+def in_step(con):
+    """Deliver the page's fresh messages to the claude pane. Errors other than a single message's own
+    failure propagate to main(), which exits (the wrapper restarts the relay)."""
+    # ONLY the phone's fresh delivery rows: direction='in', not yet send-keys'd, and NOT a
+    # transcript mirror (src_uuid IS NULL). Transcript-mirrored turns already happened.
+    rows = con.execute(
+        "SELECT id, body, author FROM claude_msg WHERE direction='in' AND NOT delivered AND src_uuid IS NULL"
+        " AND fail_reason IS NULL ORDER BY id"
+    ).fetchall()
+    if not rows:
+        return
+    pane = detect_pane()
+    if not pane:
+        print("IN: no target claude pane; leaving messages queued", flush=True)
+        return
+    for mid, body, author in rows:
         try:
-            # ONLY the phone's fresh delivery rows: direction='in', not yet send-keys'd, and NOT a
-            # transcript mirror (src_uuid IS NULL). Transcript-mirrored turns already happened.
-            rows = con.execute(
-                "SELECT id, body, author FROM claude_msg WHERE direction='in' AND NOT delivered AND src_uuid IS NULL"
-                " AND fail_reason IS NULL ORDER BY id"
-            ).fetchall()
-            if rows:
-                pane = detect_pane()
-                if not pane:
-                    print("IN: no target claude pane; leaving messages queued", flush=True)
-                else:
-                    for mid, body, author in rows:
-                        try:
-                            if FILE_REF.search(body):
-                                body = materialize(con, body)
-                                con.execute("UPDATE claude_msg SET body = %s WHERE id = %s", (body, mid))
-                            # WHO is talking: when several admins share one session, each page message
-                            # reaches Claude as "[from <author>] ...". On a single-admin host the prefix
-                            # is noise, so it is added only when multi_admin(). The row keeps the bare
-                            # body; the transcript echo still matches it (the claim compares the tail).
-                            send_to_pane(pane, f"[from {author}] {body}" if author and multi_admin(con) else body)
-                            con.execute("UPDATE claude_msg SET delivered=true WHERE id=%s", (mid,))
-                            print(f"IN: delivered #{mid} -> {pane}", flush=True)
-                        except Exception as e:
-                            # PER-ITEM failure: PARK the row (fail_reason, visible, re-queued by clearing it)
-                            # and go on to the next. `break` here head-of-line blocked every later
-                            # message behind one undeliverable paste from 09-16 to 09-19. The pane itself
-                            # being gone is caught above by detect_pane(), so this is the message's fault.
-                            print(f"IN: send #{mid} failed, parked: {e}", flush=True)
-                            con.execute("UPDATE claude_msg SET fail_reason=%s WHERE id=%s", (str(e)[:500], mid))
+            if FILE_REF.search(body):
+                body = materialize(con, body)
+                con.execute("UPDATE claude_msg SET body = %s WHERE id = %s", (body, mid))
+            # WHO is talking: when several admins share one session, each page message
+            # reaches Claude as "[from <author>] ...". On a single-admin host the prefix
+            # is noise, so it is added only when multi_admin(). The row keeps the bare
+            # body; the transcript echo still matches it (the claim compares the tail).
+            send_to_pane(pane, f"[from {author}] {body}" if author and multi_admin(con) else body)
+            con.execute("UPDATE claude_msg SET delivered=true WHERE id=%s", (mid,))
+            print(f"IN: delivered #{mid} -> {pane}", flush=True)
         except Exception as e:
-            # DIE. Do NOT catch-and-continue: this exact handler swallowed
-            # "OperationalError: the connection is closed" on every poll for hours
-            # after postgres was restarted, while the process stayed alive and the phone UI silently
-            # stopped updating. A relay that keeps looping over a dead connection is worse than one
-            # that exits: the tmux wrapper restarts it in seconds AND fires notify_claude, so a crash
-            # is visible and self-healing where a swallowed error is neither.
-            print(f"IN: FATAL {type(e).__name__}: {e}", flush=True)
-            os._exit(1)
-        try:
-            wait_wake(con, POLL)
-        except Exception as e:
-            print(f"IN: FATAL {type(e).__name__}: {e}", flush=True)
-            os._exit(1)
+            # PER-ITEM failure: PARK the row (fail_reason, visible, re-queued by clearing it)
+            # and go on to the next. `break` here head-of-line blocked every later
+            # message behind one undeliverable paste from 09-16 to 09-19. The pane itself
+            # being gone is caught above by detect_pane(), so this is the message's fault.
+            print(f"IN: send #{mid} failed, parked: {e}", flush=True)
+            con.execute("UPDATE claude_msg SET fail_reason=%s WHERE id=%s", (str(e)[:500], mid))
 
 
 def main():
-    # OUT is always run (mirror assistant transcript -> DB for the phone). IN (send-keys to a pane)
-    # is for driving a SEPARATE interactive claude pane; the CURRENT bg-pty-host session cannot be
-    # send-keys'd, so it self-delivers via a background monitor instead -> set CLAUDE_VOICE_NO_IN=1.
-    import threading
-    con_out = pg.connect(autocommit=True)
-    con_ctl = pg.connect(autocommit=True)
-    threading.Thread(target=ctl_loop, args=(con_ctl,), daemon=True).start()   # emergency stop, always on
-    if os.environ.get("CLAUDE_VOICE_NO_IN") == "1":
+    # ONE connection, ONE loop (12-06, #504): it used to be three (OUT, CTL, IN), each its own thread and
+    # connection, ~42 idle connections across gma6's projects when its Postgres hit max_connections 200.
+    # The loop tails the transcript every TAIL seconds and waits for NOTIFY claude_ui_wake on the same
+    # connection in between, so a page message or an interrupt is still picked up within milliseconds.
+    # CTL and IN query only on a NOTIFY or every POLL seconds (fallback), not on every tail tick.
+    # IN (send-keys to a pane) drives a SEPARATE interactive claude pane; the CURRENT bg-pty-host session
+    # cannot be send-keys'd, so it self-delivers via a background monitor instead -> set CLAUDE_VOICE_NO_IN=1.
+    con = pg.connect(autocommit=True)
+    con.execute(f"LISTEN {WAKE}")
+    use_in = os.environ.get("CLAUDE_VOICE_NO_IN") != "1"
+    if not use_in:
         print("IN loop disabled (current-session mode: input arrives via the session's own monitor)", flush=True)
-        out_loop(con_out)
-    else:
-        con_in = pg.connect(autocommit=True)
-        threading.Thread(target=out_loop, args=(con_out,), daemon=True).start()
-        in_loop(con_in)
+    cur = out_init()
+    print(f"relay: one connection; NOTIFY {WAKE}, CTL/IN fallback poll {POLL}s, tail {TAIL}s", flush=True)
+    woke, last_poll = True, 0.0
+    while True:
+        try:
+            if woke or time.monotonic() - last_poll >= POLL:
+                last_poll = time.monotonic()
+                ctl_step(con)
+                if use_in:
+                    in_step(con)
+            if cur:
+                out_step(con, cur)
+            woke = wait_wake(con, TAIL)
+        except Exception as e:
+            # DIE. Do NOT catch-and-continue: a handler like this once swallowed
+            # "OperationalError: the connection is closed" on every poll for hours after postgres was
+            # restarted, while the process stayed alive and the phone UI silently stopped updating. The
+            # tmux wrapper restarts the relay in seconds AND fires notify_claude.
+            import traceback; traceback.print_exc()
+            print(f"relay: FATAL {type(e).__name__}: {e}", flush=True)
+            os._exit(1)
 
 
 if __name__ == "__main__":
