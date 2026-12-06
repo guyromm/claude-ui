@@ -18,3 +18,6 @@ They can't run `board task 242` or open a path. Give them context they can click
 4. **Ask with the link.** When you need a decision, link the exact place to answer it (the task or thread),
    and say what to answer.
 5. A reply may end with `@@suggest: <text>`. The relay turns it into a one-tap suggested reply.
+6. A reply may also carry a line `@@reload` (on its own line) when you changed the page the reader sent the
+   message from and it is live. A chat embedded in that page reloads it when the reply arrives, so don't ask the
+   reader to refresh. The line is not shown.

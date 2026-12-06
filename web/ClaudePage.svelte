@@ -221,9 +221,15 @@
     } catch { return u; }
   }
 
+  // @@reload: a line an agent's reply may carry (AGENTS.md 6) when it changed the page the reader is on. A chat
+  // embedded in a page (context set: ClaudeDock) reloads that page when such a reply ARRIVES on a live poll; the
+  // initial load and the full-page /claude chat never reload. The marker line itself is not shown or read aloud.
+  const RELOAD_RE = /^@@reload[ \t]*$/m;
+  const noReload = (t) => (t || "").replace(/^@@reload[ \t]*$\n?/gm, "").trim();
+
   function md(src) {
     const blocks = [];
-    let s = esc(src || "");
+    let s = esc(noReload(src));
     s = s.replace(/```(\w*)\n?([\s\S]*?)```/g, (_, l, c) => { blocks.push(`<pre><code>${c.replace(/\n$/, "")}</code></pre>`); return `@@BLK${blocks.length - 1}@@`; });
     s = s.replace(/`([^`\n]+)`/g, "<code>$1</code>");
     // INLINE IMAGES stored in the DB (claude_img; posted with bin/cui-img): ![caption](cui-img:<uuid>).
@@ -321,7 +327,7 @@
   function speak(text) {
     try {
       if (!("speechSynthesis" in window)) return;
-      const u = new SpeechSynthesisUtterance(toPlain(text));
+      const u = new SpeechSynthesisUtterance(toPlain(noReload(text)));
       u.rate = 1.05; u.pitch = 1;
       window.speechSynthesis.cancel();
       window.speechSynthesis.speak(u);
@@ -458,7 +464,7 @@
         .then(x => x.ok ? x.json() : null)
         .then(j => { if (j && j.length) { busy = j[0].state; busySince = j[0].since; } })
         .catch(() => {});
-      let rows = await r.json();
+      let rows = await r.json(), reload = false;
       if (!from) rows = rows.reverse();     // the desc+limit fallback comes back newest-first
       if (rows.length) {
         err = "";
@@ -468,7 +474,9 @@
           lastId = Math.max(lastId, m.id);
           if (m.direction === "out" && autoRead) speak(m.body);
           if (m.direction === "out" && m.suggest) suggestion = m.suggest;   // freshest suggestion wins
+          if (from && context && m.direction === "out" && RELOAD_RE.test(m.body || "")) reload = true;
         }
+        if (reload) { flushDraft(); setTimeout(() => location.reload(), 800); return; }
         if (followOwn && rows.some(m => m.direction === "in")) {
           followOwn = false;
           tick().then(toBottom);       // the user's OWN message: show it
