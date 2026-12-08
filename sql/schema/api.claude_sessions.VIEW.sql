@@ -8,4 +8,5 @@ CREATE OR REPLACE VIEW api.claude_sessions AS
     (last_seen_at > (now() - '00:01:00'::interval)) AS online,
     page_loads, views, urls, messages, user_agent
    FROM @SCHEMA@.claude_session
-  WHERE @ADMIN@;
+  WHERE @ADMIN@
+  WITH LOCAL CHECK OPTION;
