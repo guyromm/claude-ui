@@ -37,6 +37,10 @@
   // filled into the returned node later. See README "Rendering plug-ins".
   /** @type {{ pattern: RegExp, render: (m: RegExpExecArray) => Node | null }[]} */
   export let renderers = [];
+  // optional: the host's full-page chat path (e.g. "/claude"). Set (ClaudeDock passes its chatPath), the 🔗
+  // button copies <origin><permalinkBase>#m<id>, a link that works from anywhere, and leaves the host page's
+  // own URL alone; unset, it is this page's URL + #m<id>, as before.
+  export let permalinkBase = null;
 
   let ready = false, admin = false, err = "";
   // TRUE until the first message fetch settles. Without it the page rendered "No messages yet"
@@ -728,11 +732,36 @@
     return null;
   }
   async function permalink(id) {
-    const url = `${location.origin}${location.pathname}#m${id}`;
+    const url = `${location.origin}${permalinkBase ?? location.pathname}#m${id}`;
     try { await navigator.clipboard.writeText(url); } catch {}
-    try { history.replaceState(null, "", `#m${id}`); } catch {}
+    if (permalinkBase == null) try { history.replaceState(null, "", `#m${id}`); } catch {}
     flashMsg(id);
   }
+  // SHOW A MESSAGE (a permalink clicked on the page, or the hash changing): wait for the first load, fetch the
+  // messages from <id> up to the oldest shown when it is older (bounded: id range + limit), then scroll to it
+  // and flash it. Called by ClaudeDock (bind:this) and by the hashchange listener on the full page.
+  /** @param {number|string} id */
+  export async function show(id) {
+    id = +id;
+    if (!id) return;
+    for (let i = 0; i < 50 && loadingMsgs; i++) await new Promise((r) => setTimeout(r, 100));
+    if (!document.getElementById(`m${id}`) && msgs.length && id < msgs[0].id) {
+      try {
+        const r = await fetch(`${pgrst}/claude_msg?id=gte.${id}&id=lt.${msgs[0].id}&order=id.asc&limit=500`,
+                              { headers: { Authorization: `Bearer ${getToken()}` } });
+        if (r.ok) {
+          /** @type {any[]} */
+          const rows = await r.json();
+          const have = new Set(msgs.map((m) => m.id));
+          msgs = [...rows.filter((m) => !have.has(m.id)), ...msgs];
+          await tick();
+        }
+      } catch {}
+    }
+    const node = document.getElementById(`m${id}`);
+    if (node) { stick = false; node.scrollIntoView({ block: "center" }); lastTop = el?.scrollTop ?? 0; flashMsg(id); }
+  }
+  const onHash = () => { const h = (location.hash || "").match(/^#m(\d+)$/); if (h && permalinkBase == null) show(h[1]); };
 
   // ---------- STT ----------
   function initRec() {
@@ -783,6 +812,7 @@
     try { const d = localStorage.getItem(DRAFT_KEY()); if (d && !draft) draft = d; } catch {}
     draftRestored = true;
     addEventListener("pagehide", flushDraft);   // a reload within the debounce window keeps the last keystrokes
+    addEventListener("hashchange", onHash);     // a #m<id> link clicked on the full page itself
     document.addEventListener("selectionchange", onSelect);
     focusInput();
     // ready=true FIRST and in a finally: a throw in isAdmin()/getToken() (some mobile privacy modes
@@ -798,7 +828,7 @@
         // seed lastId to the newest so we don't replay the whole history / TTS-flood on load.
         // The last 25 messages, or everything from the message to show on (a permalink #m<id>, or the
         // place read before a reload) when that is older, up to 300.
-        const h = (location.hash || "").match(/^#m(\d+)$/);
+        const h = permalinkBase == null ? (location.hash || "").match(/^#m(\d+)$/) : null;   // in the dock, the hash is the host page's
         const back = h ? null : savedPlace();
         const from = h ? +h[1] : back ? back.id : 0;
         fetch(`${pgrst}/claude_msg?order=id.desc&limit=${from ? 300 : 25}`, { headers: { Authorization: `Bearer ${getToken()}` } })
@@ -824,7 +854,7 @@
       ready = true;
     }
   });
-  onDestroy(() => { if (typeof window !== "undefined") { removeEventListener("pagehide", flushDraft); flushDraft(); } stopped = true; if (pollT !== undefined) clearTimeout(pollT); if (typeof window !== "undefined") removeEventListener("visibilitychange", onVisible); stopSpeaking(); try { rec?.stop(); } catch {} });
+  onDestroy(() => { if (typeof window !== "undefined") { removeEventListener("pagehide", flushDraft); removeEventListener("hashchange", onHash); flushDraft(); } stopped = true; if (pollT !== undefined) clearTimeout(pollT); if (typeof window !== "undefined") removeEventListener("visibilitychange", onVisible); stopSpeaking(); try { rec?.stop(); } catch {} });
 </script>
 
 <svelte:head>{#if title}<title>{title}</title>{/if}<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1" /><meta name="robots" content="noindex" /></svelte:head>
