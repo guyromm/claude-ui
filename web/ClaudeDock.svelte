@@ -7,7 +7,7 @@
   //   side   -> pinned as a full-height panel on the right (wide screens), resizable from its left
   //             edge; the page makes room for it (body margin), so nothing is hidden behind it
   // State and width are per browser (localStorage). Closing unmounts ClaudePage, which stops its polling.
-  import { onMount, onDestroy } from "svelte";
+  import { onMount, onDestroy, tick } from "svelte";
   import ClaudePage, { PAGE_MARK } from "./ClaudePage.svelte";
   // HOST CONTRACT: ClaudePage's three props, plus
   export let pgrst;
@@ -36,6 +36,10 @@
   export let openState = "site";
   /** @type {string | null} */
   export let pageKey = null;
+  // the host's full-page chat route. A click anywhere on the page on a link to <chatPath>#m<id> (a message
+  // permalink) opens the dock on that message and highlights it, instead of leaving the page; the dock's 🔗
+  // copies such links. null = links navigate as usual.
+  export let chatPath = "/claude";
 
   const SIDE_MIN = 1000;              // narrower than this, "side" falls back to the popup
   let mode = "closed";                // closed | popup | side
@@ -96,6 +100,24 @@
     else if (location.pathname !== presUrl) { presUrl = location.pathname; presencePing(false); }
   }
   let adminTimer;
+  /** @type {any} */
+  let chat;                          // the mounted ClaudePage (bind:this), for show(id)
+  // A permalink clicked on the host page: open the dock (popup, or the side panel if that was last) and show the
+  // message. Plain left clicks only: ctrl/cmd/shift/middle click still open /claude in a new tab or window.
+  /** @param {MouseEvent} e */
+  async function onLinkClick(e) {
+    if (off || !chatPath || e.defaultPrevented || e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
+    const a = /** @type {Element|null} */ (e.target instanceof Element ? e.target.closest("a[href]") : null);
+    if (!a) return;                  // target=_blank too: hosts and the chat open every link in a new tab
+    let u;
+    try { u = new URL(/** @type {HTMLAnchorElement} */ (a).href, location.href); } catch { return; }
+    const m = u.hash.match(/^#m(\d+)$/);
+    if (!m || u.origin !== location.origin || u.pathname.replace(/\/$/, "") !== chatPath.replace(/\/$/, "")) return;
+    e.preventDefault();
+    if (mode === "closed") mode = last;
+    for (let i = 0; i < 20 && !chat; i++) await tick();
+    chat?.show(m[1]);
+  }
   // browser-only setup in onMount, so hosts that server-render can mount the dock without a browser gate
   onMount(() => {
     checkAdmin();
@@ -103,6 +125,7 @@
     presTimer = setInterval(() => { if (presence && admin && presStarted && !document.hidden) presencePing(false); }, 30000);
     addEventListener("resize", onResize);
     addEventListener("keydown", onKey);
+    document.addEventListener("click", onLinkClick, true);
   });
   $: off = hidden || !admin;
   $: shown = off ? "closed" : mode === "side" && vw < SIDE_MIN ? "popup" : mode;
@@ -117,6 +140,7 @@
     if (typeof window === "undefined") return;
     removeEventListener("resize", onResize);
     removeEventListener("keydown", onKey);
+    document.removeEventListener("click", onLinkClick, true);
     clearInterval(adminTimer);
     clearInterval(presTimer);
     document.documentElement.classList.remove("claude-docked");
@@ -151,7 +175,7 @@
     </div>
     <!-- every message says which page it was sent from: the session cannot see the viewer's screen;
          the viewer can, so the dock does not echo it back in the bubbles -->
-    <ClaudePage {pgrst} {getToken} {refreshToken} {isAdmin} {renderers} context={() => PAGE_MARK + "\n" + location.href} hideContext title={null} />
+    <ClaudePage bind:this={chat} permalinkBase={chatPath} {pgrst} {getToken} {refreshToken} {isAdmin} {renderers} context={() => PAGE_MARK + "\n" + location.href} hideContext title={null} />
   </aside>
 {/if}
 
