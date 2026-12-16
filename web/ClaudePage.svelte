@@ -41,6 +41,10 @@
   // button copies <origin><permalinkBase>#m<id>, a link that works from anywhere, and leaves the host page's
   // own URL alone; unset, it is this page's URL + #m<id>, as before.
   export let permalinkBase = null;
+  // optional: a URL of this agent's running summary of the conversation (what was decided, what waits on
+  // the viewer, what is in progress), kept by the agent itself, e.g. a board doc. Set, the header shows a
+  // permanent "📋 summary" link to it (opens in a new tab).
+  export let summaryUrl = null;
 
   let ready = false, admin = false, err = "";
   // TRUE until the first message fetch settles. Without it the page rendered "No messages yet"
@@ -876,6 +880,7 @@
       </span>
     {/if}
     <div class="tg">
+      {#if summaryUrl}<a class="sum" href={summaryUrl} target="_blank" rel="noopener" title="this agent's summary of the conversation: decisions, what waits on you, what is in progress">📋 summary</a>{/if}
       <button class="emg" on:click={() => ctl("int")} title="interrupt the current turn (SIGINT, like ESC)">⎋ esc</button>
       <button class="emg hard" on:click={() => ctl("int2")} title="double SIGINT (Ctrl-C)">■ stop</button>
       <button class:on={autoRead} on:click={() => { autoRead = !autoRead; if (!autoRead) stopSpeaking(); try { localStorage.setItem("claude_ui_autoread", autoRead ? "1" : "0"); } catch {} }} title="read new replies aloud">🔊 {autoRead ? "auto" : "off"}</button>
@@ -1026,6 +1031,8 @@
   header { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: .3rem .5rem; padding: .5rem .7rem; border-bottom: 1px solid #e6eaed; }
   header b { color: #1c2733; }
   .tg button { border: 1px solid #ddd; background: #fff; border-radius: 999px; padding: .2rem .6rem; font-size: .8rem; color: #666; cursor: pointer; margin-left: .3rem; }
+  .tg a.sum { border: 1px solid #1e8f4e; background: #fff; border-radius: 999px; padding: .2rem .6rem; font-size: .8rem; color: #1e8f4e; text-decoration: none; font-weight: 600; white-space: nowrap; }
+  .tg a.sum:hover { background: #eaf6ef; }
   .tg button.on { border-color: #1e8f4e; color: #1e8f4e; font-weight: 600; }
   .tg button.emg { border-color: #e0a800; color: #a06f00; font-weight: 600; }
   .tg button.emg.hard { border-color: #c0392b; color: #c0392b; }
