@@ -80,7 +80,8 @@
   // TICK for the live churn counter. The busy state itself only refreshes on the 2s poll; without a
   // local clock the elapsed time would jump in 2s steps and look frozen between polls.
   let nowMs = Date.now();
-  setInterval(() => { nowMs = Date.now(); }, 1000);
+  // cleared in onDestroy: a leaked timer kept every closed dock's whole chat view alive (guy's Firefox at 1 GB, board 12-16)
+  const clockT = setInterval(() => { nowMs = Date.now(); }, 1000);
   // elapsed churn, formatted the same way the relay formats the permanent record, so the live
   // counter and the system message it turns into read identically.
   function churn(sinceIso) {
@@ -846,7 +847,7 @@
                               else el?.scrollTo(0, el.scrollHeight);
                             }); })
           .catch(() => {})
-          .finally(() => { loadingMsgs = false; addEventListener("visibilitychange", onVisible); pollLoop(); });
+          .finally(() => { loadingMsgs = false; if (stopped) return; addEventListener("visibilitychange", onVisible); pollLoop(); });
       }
     } catch (e) {
       err = "init: " + (e?.message || e);
@@ -854,7 +855,7 @@
       ready = true;
     }
   });
-  onDestroy(() => { if (typeof window !== "undefined") { removeEventListener("pagehide", flushDraft); removeEventListener("hashchange", onHash); flushDraft(); } stopped = true; if (pollT !== undefined) clearTimeout(pollT); if (typeof window !== "undefined") removeEventListener("visibilitychange", onVisible); stopSpeaking(); try { rec?.stop(); } catch {} });
+  onDestroy(() => { clearInterval(clockT); if (typeof window !== "undefined") { removeEventListener("pagehide", flushDraft); removeEventListener("hashchange", onHash); document.removeEventListener("selectionchange", onSelect); flushDraft(); } stopped = true; if (pollT !== undefined) clearTimeout(pollT); if (typeof window !== "undefined") removeEventListener("visibilitychange", onVisible); stopSpeaking(); try { rec?.stop(); } catch {} });
 </script>
 
 <svelte:head>{#if title}<title>{title}</title>{/if}<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1" /><meta name="robots" content="noindex" /></svelte:head>
