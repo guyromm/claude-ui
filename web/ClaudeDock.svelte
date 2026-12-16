@@ -40,6 +40,8 @@
   // permalink) opens the dock on that message and highlights it, instead of leaving the page; the dock's 🔗
   // copies such links. null = links navigate as usual.
   export let chatPath = "/claude";
+  // optional: this agent's running conversation summary (ClaudePage shows a "📋 summary" link in the header)
+  export let summaryUrl = null;
 
   const SIDE_MIN = 1000;              // narrower than this, "side" falls back to the popup
   let mode = "closed";                // closed | popup | side
@@ -175,7 +177,7 @@
     </div>
     <!-- every message says which page it was sent from: the session cannot see the viewer's screen;
          the viewer can, so the dock does not echo it back in the bubbles -->
-    <ClaudePage bind:this={chat} permalinkBase={chatPath} {pgrst} {getToken} {refreshToken} {isAdmin} {renderers} context={() => PAGE_MARK + "\n" + location.href} hideContext title={null} />
+    <ClaudePage bind:this={chat} permalinkBase={chatPath} {pgrst} {getToken} {refreshToken} {isAdmin} {renderers} {summaryUrl} context={() => PAGE_MARK + "\n" + location.href} hideContext title={null} />
   </aside>
 {/if}
 

@@ -98,6 +98,10 @@ restart `voice-relay`: a newer relay may read columns the older schema lacks and
 - `getToken()` — returns the viewer's JWT (the page sends `Authorization: Bearer`).
 - `isAdmin()` — client-side predicate only; the server-side gate is the `api.claude_*` objects, which
   evaluate the `@ADMIN@` expression you rendered (`CLAUDE_UI_ADMIN_FN`, default `<schema>.is_admin()`).
+- `summaryUrl` (optional, also on ClaudeDock) — the agent's running summary of the conversation (decisions,
+  what waits on the viewer, what is in progress), kept up to date by the agent itself, e.g. a board doc
+  `https://board.example.com/docs/chat-summary-<handle>`. Set, the header shows a permanent "📋 summary" link
+  (new tab), in the dock and on the full page alike.
 - `loginUrl` (optional) — the host's sign-in page with the return parameter last, e.g. `"/login?next="`:
   the page's own path is appended URL-encoded. A signed-out viewer is redirected there; a signed-in
   non-admin gets "Admins only" with a sign-in link. Without it the page only says "Admins only".
